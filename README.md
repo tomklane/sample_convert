@@ -35,13 +35,36 @@ It's built in Rust and needs nothing else installed (no ffmpeg).
   subfolder next to each file (default `48k`), or into one folder that mirrors the source
   structure.
 
+## Updates
+
+The app updates itself. When it opens it checks GitHub Releases, and if there's a newer
+version a green **Update to x.y.z** button appears at the top right. Clicking it shows
+what's new. **Install and restart** downloads the new version, checks its SHA-256 against
+GitHub, swaps it in and reopens the app. On macOS the whole `.app` is replaced, so the code
+signature stays intact. You can also **Skip this version**, check by hand with **Check for
+updates**, or turn off the automatic check in the same window. From the command line,
+`sample_convert --update` does the same thing.
+
+On macOS, keep the app in **Applications** (or any folder you can write to). If it's run
+straight from Downloads, macOS runs it from a temporary read-only copy and the app will ask
+you to move it first.
+
+### Publishing a new version
+
+1. Bump `version` in `Cargo.toml` (for example `0.2.0`) and commit.
+2. Tag and push: `git tag v0.2.0 && git push origin main --tags`.
+
+GitHub Actions builds macOS, Windows and Linux, creates the release with notes made from
+the commits, and attaches the zips. Every installed copy then offers the update. The build
+fails if the tag and `Cargo.toml` disagree, because the updater compares them.
+
 ## Download
 
 Builds for macOS (universal, Apple Silicon and Intel), Windows and Linux are made by
 GitHub Actions:
 
-- **Releases:** tag a version (`git tag v0.1.0 && git push --tags`) and the zips are
-  attached to a GitHub Release.
+- **Releases:** the [latest release](https://github.com/tomklane/sample_convert/releases/latest)
+  has the macOS, Windows and Linux zips.
 - **Every push:** open the **Actions** tab, pick the latest run and download the zip under
   *Artifacts*.
 
@@ -69,6 +92,8 @@ The same engine runs without the window:
 ```
 sample_convert --cli --rate 48000 --bits 24 "/Volumes/CARD/Sound"
 sample_convert --cli --rate 44100 --type flac --bits 16 --out ~/Desktop/flac *.wav
+sample_convert --update      # install the latest release
+sample_convert --version
 ```
 
 | Option | Values | Default |

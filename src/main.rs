@@ -17,6 +17,9 @@ Run with no arguments (or only file paths) to open the app.
 Command line:
   sample_convert --cli [options] <files or folders>...
 
+  sample_convert --version
+  sample_convert --update     download and install the latest release
+
 Options:
   --rate <Hz|keep>        target sample rate (default 48000)
   --type <wav|aiff|flac>  output file type (default wav)
@@ -36,6 +39,13 @@ fn main() {
         // macOS adds -psn_… when launched from Finder on old systems.
         .filter(|a| !a.starts_with("-psn_"))
         .collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("sample_convert {}", sample_convert::update::CURRENT_VERSION);
+        return;
+    }
+    if args.iter().any(|a| a == "--update") {
+        std::process::exit(run_update());
+    }
     if args
         .iter()
         .any(|a| a == "--cli" || a == "-h" || a == "--help")
@@ -182,6 +192,61 @@ fn run_cli(args: Vec<String>) -> i32 {
         1
     } else {
         0
+    }
+}
+
+fn run_update() -> i32 {
+    use sample_convert::update;
+    update::cleanup_old();
+    println!("Current version: {}", update::CURRENT_VERSION);
+    let rel = match update::check() {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            println!("You're up to date.");
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("Update check failed: {e:#}");
+            return 1;
+        }
+    };
+    println!("Version {} is available.", rel.version);
+    let Some(asset) = rel.asset else {
+        eprintln!(
+            "That release has no {} download. See {}",
+            update::asset_name(),
+            rel.page
+        );
+        return 1;
+    };
+    let cancel = AtomicBool::new(false);
+    let mut last = -1i32;
+    let zip = match update::download(
+        &asset,
+        &mut |p| {
+            let pct = (p * 100.0) as i32;
+            if pct / 10 != last / 10 {
+                last = pct;
+                println!("  downloading… {pct}%");
+            }
+        },
+        &cancel,
+    ) {
+        Ok(z) => z,
+        Err(e) => {
+            eprintln!("Download failed: {e:#}");
+            return 1;
+        }
+    };
+    match update::install(&zip) {
+        Ok(p) => {
+            println!("Installed {} at {}", rel.version, p.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("Install failed: {e:#}");
+            1
+        }
     }
 }
 

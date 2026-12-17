@@ -6,4 +6,5 @@ pub mod metadata;
 pub mod reader;
 pub mod resample;
 pub mod settings;
+pub mod update;
 pub mod writer;

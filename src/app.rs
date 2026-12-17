@@ -7,6 +7,7 @@ use sample_convert::convert::{self, already_matches, output_format, Outcome};
 use sample_convert::metadata::format_time_of_day;
 use sample_convert::reader::{self, is_audio_file, SourceInfo};
 use sample_convert::settings::*;
+use sample_convert::update::{self, Prefs, Release};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +41,28 @@ enum Msg {
     Progress(usize, f32),
     Finished(usize, Result<Outcome, String>),
     BatchDone,
+    UpdateChecked(Result<Option<Release>, String>),
+    UpdateProgress(f32),
+    UpdateInstalled(Result<PathBuf, String>),
+}
+
+enum UpdState {
+    Idle,
+    Checking { manual: bool },
+    UpToDate,
+    Available(Release),
+    Downloading(Release, f32),
+    Installing,
+    Failed(String),
+}
+
+enum UpdAction {
+    None,
+    Check,
+    Install(Release),
+    Skip(String),
+    Cancel,
+    Close,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,6 +97,11 @@ pub struct App {
     cancel: Arc<AtomicBool>,
     started_at: Option<Instant>,
     log: Vec<(Color32, String)>,
+
+    prefs: Prefs,
+    upd: UpdState,
+    show_update: bool,
+    upd_cancel: Arc<AtomicBool>,
 }
 
 impl App {
@@ -104,11 +132,226 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             started_at: None,
             log: Vec::new(),
+            prefs: Prefs::load(),
+            upd: UpdState::Idle,
+            show_update: false,
+            upd_cancel: Arc::new(AtomicBool::new(false)),
         };
+        update::cleanup_old();
         if !initial.is_empty() {
             app.add_paths(initial, &cc.egui_ctx);
         }
+        if app.prefs.auto_check {
+            app.start_check(false, &cc.egui_ctx);
+        }
         app
+    }
+
+    fn updating(&self) -> bool {
+        matches!(self.upd, UpdState::Downloading(..) | UpdState::Installing)
+    }
+
+    fn start_check(&mut self, manual: bool, ctx: &egui::Context) {
+        if matches!(self.upd, UpdState::Checking { .. }) || self.updating() {
+            return;
+        }
+        self.upd = UpdState::Checking { manual };
+        if manual {
+            self.show_update = true;
+        }
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = update::check().map_err(|e| e.to_string());
+            tx.send(Msg::UpdateChecked(r)).ok();
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_install(&mut self, release: Release, ctx: &egui::Context) {
+        let Some(asset) = release.asset.clone() else {
+            self.upd = UpdState::Failed(format!(
+                "Version {} doesn't have a download for this computer yet.",
+                release.version
+            ));
+            return;
+        };
+        self.upd = UpdState::Downloading(release, 0.0);
+        self.upd_cancel = Arc::new(AtomicBool::new(false));
+        let (tx, ctx, cancel) = (self.tx.clone(), ctx.clone(), self.upd_cancel.clone());
+        std::thread::spawn(move || {
+            let mut last = Instant::now();
+            let mut prog = |p: f32| {
+                if last.elapsed().as_millis() > 80 {
+                    last = Instant::now();
+                    tx.send(Msg::UpdateProgress(p)).ok();
+                    ctx.request_repaint();
+                }
+            };
+            let r = update::download(&asset, &mut prog, &cancel).and_then(|zip| {
+                tx.send(Msg::UpdateProgress(1.0)).ok();
+                update::install(&zip)
+            });
+            tx.send(Msg::UpdateInstalled(r.map_err(|e| e.to_string())))
+                .ok();
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if !self.show_update {
+            return;
+        }
+        let mut open = true;
+        let mut action = UpdAction::None;
+        let running = self.running;
+        let busy = self.updating();
+        egui::Window::new("Software Update")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                match &self.upd {
+                    UpdState::Idle | UpdState::Checking { .. } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking for updates…");
+                        });
+                    }
+                    UpdState::UpToDate => {
+                        ui.label(RichText::new("You're up to date").strong().size(16.0));
+                        ui.label(format!(
+                            "Sample Convert {} is the latest version.",
+                            update::CURRENT_VERSION
+                        ));
+                        ui.add_space(6.0);
+                        if ui.button("OK").clicked() {
+                            action = UpdAction::Close;
+                        }
+                    }
+                    UpdState::Available(r) => {
+                        ui.label(
+                            RichText::new(format!("Sample Convert {} is available", r.version))
+                                .strong()
+                                .size(16.0),
+                        );
+                        ui.label(
+                            RichText::new(format!("You have version {}.", update::CURRENT_VERSION))
+                                .weak(),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("What's new").strong());
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(400.0);
+                                    if r.notes.trim().is_empty() {
+                                        ui.label(RichText::new("No release notes.").weak());
+                                    }
+                                    for line in r.notes.trim().lines() {
+                                        render_note_line(ui, line);
+                                    }
+                                });
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let can = !running && r.asset.is_some();
+                            let btn =
+                                egui::Button::new(RichText::new("Install and restart").strong())
+                                    .fill(Color32::from_rgb(40, 110, 200));
+                            let resp = ui.add_enabled(can, btn);
+                            let resp = if running {
+                                resp.on_disabled_hover_text(
+                                    "Finish or cancel the current conversion first.",
+                                )
+                            } else if r.asset.is_none() {
+                                resp.on_disabled_hover_text(
+                                    "This release has no download for this computer.",
+                                )
+                            } else {
+                                resp
+                            };
+                            if resp.clicked() {
+                                action = UpdAction::Install(r.clone());
+                            }
+                            if ui.button("Skip this version").clicked() {
+                                action = UpdAction::Skip(r.version.clone());
+                            }
+                            if ui.button("Later").clicked() {
+                                action = UpdAction::Close;
+                            }
+                        });
+                        ui.hyperlink_to("View release on GitHub", &r.page);
+                    }
+                    UpdState::Downloading(r, p) => {
+                        ui.label(format!("Downloading Sample Convert {}…", r.version));
+                        ui.add(egui::ProgressBar::new(*p).show_percentage());
+                        if ui.button("Cancel").clicked() {
+                            action = UpdAction::Cancel;
+                        }
+                    }
+                    UpdState::Installing => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Installing…");
+                        });
+                    }
+                    UpdState::Failed(e) => {
+                        ui.label(RichText::new("The update didn't work").strong().size(16.0));
+                        ui.label(RichText::new(e).color(Color32::from_rgb(230, 110, 110)));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Try again").clicked() {
+                                action = UpdAction::Check;
+                            }
+                            ui.hyperlink_to("Download from GitHub", update::releases_page());
+                        });
+                    }
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                if ui
+                    .checkbox(
+                        &mut self.prefs.auto_check,
+                        "Check for updates when Sample Convert opens",
+                    )
+                    .changed()
+                {
+                    self.prefs.save();
+                }
+            });
+        match action {
+            UpdAction::None => {}
+            UpdAction::Check => {
+                self.upd = UpdState::Idle;
+                self.start_check(true, ctx);
+            }
+            UpdAction::Install(r) => self.start_install(r, ctx),
+            UpdAction::Skip(v) => {
+                self.prefs.skipped_version = Some(v);
+                self.prefs.save();
+                self.upd = UpdState::Idle;
+                self.show_update = false;
+            }
+            UpdAction::Cancel => self.upd_cancel.store(true, Ordering::Relaxed),
+            UpdAction::Close => {
+                if matches!(self.upd, UpdState::UpToDate | UpdState::Failed(_)) {
+                    self.upd = UpdState::Idle;
+                }
+                self.show_update = false;
+            }
+        }
+        // The window stays open while an update is downloading or installing.
+        if !open && !busy {
+            self.show_update = false;
+            if matches!(self.upd, UpdState::UpToDate | UpdState::Failed(_)) {
+                self.upd = UpdState::Idle;
+            }
+        }
     }
 
     fn sync_settings(&mut self) {
@@ -178,9 +421,54 @@ impl App {
         self.rows.iter_mut().find(|r| r.id == id)
     }
 
-    fn handle_messages(&mut self) {
+    fn handle_messages(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
+                Msg::UpdateChecked(r) => {
+                    let manual = matches!(self.upd, UpdState::Checking { manual: true });
+                    self.upd = match r {
+                        Ok(Some(rel)) => {
+                            let skipped =
+                                self.prefs.skipped_version.as_deref() == Some(rel.version.as_str());
+                            if skipped && !manual {
+                                UpdState::Idle
+                            } else {
+                                UpdState::Available(rel)
+                            }
+                        }
+                        Ok(None) if manual => UpdState::UpToDate,
+                        Err(e) if manual => UpdState::Failed(e),
+                        // Automatic checks fail quietly (offline, rate limited…).
+                        _ => UpdState::Idle,
+                    };
+                }
+                Msg::UpdateProgress(p) => {
+                    if p >= 1.0 {
+                        if matches!(self.upd, UpdState::Downloading(..)) {
+                            self.upd = UpdState::Installing;
+                        }
+                    } else if let UpdState::Downloading(_, prog) = &mut self.upd {
+                        *prog = p;
+                    }
+                }
+                Msg::UpdateInstalled(r) => {
+                    match r.and_then(|p| update::relaunch(&p).map_err(|e| e.to_string())) {
+                        Ok(()) => {
+                            // The new version is starting; close this one.
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => {
+                            self.upd = if e == "cancelled" {
+                                UpdState::Idle
+                            } else {
+                                UpdState::Failed(e)
+                            };
+                            if matches!(self.upd, UpdState::Idle) {
+                                self.show_update = false;
+                            }
+                        }
+                    }
+                }
                 Msg::Probed(id, r) => {
                     if let Some(row) = self.row_mut(id) {
                         match r {
@@ -678,6 +966,38 @@ impl App {
     }
 }
 
+/// Just enough Markdown for GitHub release notes: headings, bullets, bold markers and links.
+fn render_note_line(ui: &mut egui::Ui, line: &str) {
+    let t = line.trim_end();
+    let clean = |s: &str| s.replace("**", "").replace('`', "");
+    if t.trim().is_empty() {
+        ui.add_space(4.0);
+    } else if let Some(h) = t.trim_start().strip_prefix('#') {
+        ui.label(RichText::new(clean(h.trim_start_matches('#').trim())).strong());
+    } else if let Some(b) = t
+        .trim_start()
+        .strip_prefix("- ")
+        .or_else(|| t.trim_start().strip_prefix("* "))
+    {
+        let text = clean(b);
+        // GitHub's generated notes end bullets with a PR link; show it as a link.
+        if let Some(i) = text.find("https://") {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("•  {}", text[..i].trim_end()));
+                let url = text[i..].split_whitespace().next().unwrap_or("");
+                ui.hyperlink_to(url.rsplit('/').next().unwrap_or(url), url);
+            });
+        } else {
+            ui.label(format!("•  {text}"));
+        }
+    } else if t.trim_start().starts_with("https://") {
+        let url = t.trim();
+        ui.hyperlink(url);
+    } else {
+        ui.label(clean(t));
+    }
+}
+
 fn ui_modifiers(resp: &egui::Response) -> bool {
     resp.ctx.input(|i| i.modifiers.command || i.modifiers.shift)
 }
@@ -703,7 +1023,7 @@ fn open_folder(dir: &Path) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_messages();
+        self.handle_messages(ctx);
 
         // Drag and drop.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -765,6 +1085,38 @@ impl eframe::App for App {
                         self.rows.clear();
                     }
                 });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match &self.upd {
+                        UpdState::Available(r) => {
+                            let b = egui::Button::new(
+                                RichText::new(format!("Update to {}", r.version))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(40, 140, 80));
+                            if ui.add(b).clicked() {
+                                self.show_update = true;
+                            }
+                        }
+                        UpdState::Downloading(_, p) => {
+                            if ui.button(format!("Updating… {:.0}%", p * 100.0)).clicked() {
+                                self.show_update = true;
+                            }
+                        }
+                        UpdState::Checking { .. } | UpdState::Installing => {
+                            ui.spinner();
+                        }
+                        _ => {
+                            if ui.small_button("Check for updates").clicked() {
+                                self.start_check(true, ctx);
+                            }
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!("v{}", update::CURRENT_VERSION))
+                            .weak()
+                            .small(),
+                    );
+                });
             });
             ui.add_space(4.0);
         });
@@ -802,7 +1154,7 @@ impl eframe::App for App {
                     let btn = egui::Button::new(RichText::new(label).size(16.0).strong())
                         .min_size(egui::vec2(160.0, 32.0))
                         .fill(Color32::from_rgb(40, 110, 200));
-                    if ui.add_enabled(ready > 0, btn).clicked() {
+                    if ui.add_enabled(ready > 0 && !self.updating(), btn).clicked() {
                         self.start(ctx);
                     }
                 }
@@ -854,6 +1206,8 @@ impl eframe::App for App {
                 });
             ui.add_space(4.0);
         });
+
+        self.update_window(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.rows.is_empty() {

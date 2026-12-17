@@ -9,13 +9,19 @@ repository = "https://github.com/tomklane/sample_convert"
 [dependencies]
 anyhow = "1.0.105"
 crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
 eframe = "0.29"
 egui_extras = "0.29"
 flacenc = "0.5.1"
 rfd = "0.15"
 rubato = "0.16"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 symphonia = { version = "0.5", features = ["all"] }
+ureq = "2"
 walkdir = "3.1.1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3

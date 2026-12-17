@@ -1,0 +1,31 @@
+[package]
+name = "sample_convert"
+version = "0.1.0"
+edition = "2021"
+description = "Batch sample-rate and format converter that keeps every channel and BWF timecode"
+license = "MIT"
+repository = "https://github.com/tomklane/sample_convert"
+
+[dependencies]
+anyhow = "1.0.105"
+crossbeam-channel = "0.5.17"
+eframe = "0.29"
+egui_extras = "0.29"
+flacenc = "0.5.1"
+rfd = "0.15"
+rubato = "0.16"
+symphonia = { version = "0.5", features = ["all"] }
+walkdir = "3.1.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Resampling is slow in an unoptimised build; keep tests and `cargo run` usable.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,100 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+
+  macos:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build universal binary
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create -output dist/sample_convert \
+            target/aarch64-apple-darwin/release/sample_convert \
+            target/x86_64-apple-darwin/release/sample_convert
+      - name: Make the .app
+        run: |
+          APP="dist/Sample Convert.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp dist/sample_convert "$APP/Contents/MacOS/sample_convert"
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          sed "s/__VERSION__/$VERSION/" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          cd dist && ditto -c -k --keepParent "Sample Convert.app" Sample-Convert-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sample-Convert-macOS
+          path: dist/Sample-Convert-macOS.zip
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Sample-Convert-macOS.zip
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/sample_convert.exe "dist/Sample Convert.exe"
+          Compress-Archive -Path "dist/Sample Convert.exe" -DestinationPath dist/Sample-Convert-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sample-Convert-Windows
+          path: dist/Sample-Convert-Windows.zip
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Sample-Convert-Windows.zip
+
+  linux:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: |
+          mkdir -p dist
+          tar -C target/release -czf dist/sample_convert-linux-x86_64.tar.gz sample_convert
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sample_convert-linux
+          path: dist/sample_convert-linux-x86_64.tar.gz
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/sample_convert-linux-x86_64.tar.gz
